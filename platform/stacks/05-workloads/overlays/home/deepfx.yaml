@@ -1369,7 +1369,7 @@ apps:
                       - name: harbor-secret
                     containers:
                       - name: mt5-bridge
-                        image: harbor.home.lab/restack/deepfx/mt5-bridge@sha256:9244ff8fabec4a26896e99b39bc9553f9e9183cd44d8ec1548beabfc44b141d6
+                        image: harbor.home.lab/restack/deepfx/mt5-bridge@sha256:7891b7b6a38384043216fa6acfda11f76e5f04c57b146b7697cfde5a691115e5
                         # main-1dd783b: native take-profit (restack/deepfx#114) and request timing logs (#115).
                         imagePullPolicy: IfNotPresent
                         envFrom:
@@ -1617,7 +1617,7 @@ apps:
                       - name: harbor-secret
                     containers:
                       - name: mt5-bridge
-                        image: harbor.home.lab/restack/deepfx/mt5-bridge@sha256:9244ff8fabec4a26896e99b39bc9553f9e9183cd44d8ec1548beabfc44b141d6
+                        image: harbor.home.lab/restack/deepfx/mt5-bridge@sha256:7891b7b6a38384043216fa6acfda11f76e5f04c57b146b7697cfde5a691115e5
                         # main-1dd783b: native take-profit (restack/deepfx#114) and request timing logs (#115).
                         imagePullPolicy: IfNotPresent
                         envFrom:
