@@ -1047,8 +1047,8 @@ apps:
               type: Recreate
             image:
               repository: harbor.home.lab/restack/deepfx/mt5-bridge
-              tag: main-ae2f408
-              digest: sha256:9244ff8fabec4a26896e99b39bc9553f9e9183cd44d8ec1548beabfc44b141d6
+              tag: wine11-20261210-d71c979
+              digest: sha256:7891b7b6a38384043216fa6acfda11f76e5f04c57b146b7697cfde5a691115e5
               pullPolicy: Always
             imagePullSecrets:
               - name: harbor-secret
