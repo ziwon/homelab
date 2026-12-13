@@ -30,7 +30,7 @@ apps:
                       - name: harbor-secret
                     containers:
                       - name: landing
-                        image: harbor.home.lab/restack/www:main-2ec31f7
+                        image: harbor.home.lab/restack/www:main-73db8ef
                         imagePullPolicy: Always
                         ports:
                           - containerPort: 80
