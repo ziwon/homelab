@@ -6,38 +6,10 @@ apps:
     dependencies:
       - redis-raw
     source:
-      repoURL: oci://registry-1.docker.io/cloudpirates/redis
-      chart: .
-      targetRevision: 0.15.3 
-      helm:
-        releaseName: redis
-        values: |
-          architecture: replication
-          replicaCount: 3
-
-          auth:
-            enabled: true
-            sentinel: true
-            existingSecret: redis-managed-secrets
-            existingSecretPasswordKey: password
-
-          persistence:
-            enabled: true
-            storageClass: local-path
-            size: 10Gi
-
-          sentinel:
-            enabled: true
-            masterName: master
-            quorum: 2
-
-          metrics:
-            enabled: true
-            service:
-              type: ClusterIP
-              port: 9121
-            serviceMonitor:
-              enabled: false
+      repoURL: git@github.com:ziwon/homelab.git
+      targetRevision: main
+      path: platform/stacks/kustomize/redis
+      kustomize: {}
 
   - name: redis-raw
     namespace: redis
