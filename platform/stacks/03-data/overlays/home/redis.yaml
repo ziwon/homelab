@@ -121,6 +121,11 @@ apps:
                               timeout connect 3s
                               timeout client 1m
                               timeout server 1m
+                              default-server check inter 1s fall 2 rise 1 resolvers kubernetes init-addr libc,none
+
+                            # Pod IPs change on every restart, so keep resolving instead of only at startup
+                            resolvers kubernetes
+                              parse-resolv-conf
 
                             frontend redis
                               bind *:6379
@@ -135,9 +140,9 @@ apps:
                               tcp-check expect string role:master
                               tcp-check send QUIT\r\n
                               tcp-check expect string +OK
-                              server redis-0 redis-0.redis-headless.redis.svc.cluster.local:6379 check inter 1s fall 2 rise 1
-                              server redis-1 redis-1.redis-headless.redis.svc.cluster.local:6379 check inter 1s fall 2 rise 1
-                              server redis-2 redis-2.redis-headless.redis.svc.cluster.local:6379 check inter 1s fall 2 rise 1
+                              server redis-0 redis-0.redis-headless.redis.svc.cluster.local:6379
+                              server redis-1 redis-1.redis-headless.redis.svc.cluster.local:6379
+                              server redis-2 redis-2.redis-headless.redis.svc.cluster.local:6379
                             EOF
                             haproxy -c -f /tmp/haproxy.cfg
                             exec haproxy -f /tmp/haproxy.cfg
