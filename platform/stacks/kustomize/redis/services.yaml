@@ -12,6 +12,8 @@ metadata:
 spec:
   type: ClusterIP
   clusterIP: None
+  # Starting pods must find each other before they are Ready, or they can pick different masters
+  publishNotReadyAddresses: true
   ports:
     - port: 6379
       targetPort: redis

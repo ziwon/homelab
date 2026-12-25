@@ -52,7 +52,8 @@ spec:
               POD_ORDINAL=$(hostname | sed 's/.*-//')
               MY_HOSTNAME=$(hostname)
 
-              touch /tmp/redis.conf
+              # The emptyDir survives a node reboot; a leftover replicaof would override the role chosen below
+              : > /tmp/redis.conf
 
               echo "Pod ordinal: $POD_ORDINAL, hostname: $MY_HOSTNAME"
               # Add Redis configurations for better Sentinel failover tolerance
@@ -60,15 +61,18 @@ spec:
               echo "# Configurations for Kubernetes force deletion tolerance" >> /tmp/redis.conf
               echo "min-slaves-to-write 0" >> /tmp/redis.conf
               echo "min-slaves-max-lag 0" >> /tmp/redis.conf
+              # A master needs this too: Sentinel can demote it later without a restart
+              echo "masterauth ${REDIS_PASSWORD}" >> /tmp/redis.conf
 
               # Try to determine current master from Sentinel (if any sentinel is available)
+              # The timeout matters after a node reboot: DNS still has old pod IPs and a connect hangs for minutes
               CURRENT_MASTER=""
               SENTINEL_FOUND=false
 
               # Check if any sentinel is already running and knows the master
               for i in $(seq 0 2); do
                 SENTINEL_HOST="redis-${i}.redis-headless"
-                MASTER_INFO=$(redis-cli -h "${SENTINEL_HOST}" -p 26379 -a "${REDIS_PASSWORD}" sentinel get-master-addr-by-name master 2>/dev/null | head -1 || echo "")
+                MASTER_INFO=$(timeout 3 redis-cli -h "${SENTINEL_HOST}" -p 26379 -a "${REDIS_PASSWORD}" sentinel get-master-addr-by-name master 2>/dev/null | head -1 || echo "")
                 if [ -n "$MASTER_INFO" ] && [ "$MASTER_INFO" != "Could not connect" ]; then
                   CURRENT_MASTER="$MASTER_INFO"
                   SENTINEL_FOUND=true
@@ -81,16 +85,14 @@ spec:
               if [ "$SENTINEL_FOUND" = true ] && [ -n "$CURRENT_MASTER" ]; then
                 # Sentinel knows the master - configure accordingly
                 MY_HOSTNAME=$(hostname)
-                MY_HOSTNAME_FQDN="${MY_HOSTNAME}.redis-headless"
                 MY_IP=$(hostname -i)
 
-                # Check if I am the master by hostname or IP
-                if [ "$MY_IP" = "$CURRENT_MASTER" ] || [ "$MY_HOSTNAME_FQDN" = "$CURRENT_MASTER" ] || [ "$MY_HOSTNAME" = "$CURRENT_MASTER" ]; then
+                # Sentinel may report an IP, a short service name or an FQDN, so compare only the pod name
+                if [ "$MY_IP" = "$CURRENT_MASTER" ] || [ "$MY_HOSTNAME" = "${CURRENT_MASTER%%.*}" ]; then
                   echo "I am the current master according to Sentinel"
                 else
                   echo "Configuring as replica of current master: $CURRENT_MASTER"
                   echo "replicaof $CURRENT_MASTER 6379" >> /tmp/redis.conf
-                  echo "masterauth ${REDIS_PASSWORD}" >> /tmp/redis.conf
                 fi
               else
                 # No sentinel available - use bootstrap logic
@@ -100,7 +102,6 @@ spec:
                   MASTER_HOSTNAME="redis-0.redis-headless"
                   echo "replicaof $MASTER_HOSTNAME 6379" >> /tmp/redis.conf
                   echo "Bootstrap replica using pod-0 hostname: $MASTER_HOSTNAME"
-                  echo "masterauth ${REDIS_PASSWORD}" >> /tmp/redis.conf
                 else
                   echo "Bootstrap mode: pod-0 starting as initial master"
                 fi
@@ -273,7 +274,7 @@ spec:
               for i in $(seq 0 2); do
                 if [ "$i" != "$POD_ORDINAL" ]; then
                   SENTINEL_HOST="redis-${i}.redis-headless"
-                  EXISTING_MASTER=$(redis-cli -h "${SENTINEL_HOST}" -p 26379 -a "${REDIS_PASSWORD}" sentinel get-master-addr-by-name master 2>/dev/null | head -1 || echo "")
+                  EXISTING_MASTER=$(timeout 3 redis-cli -h "${SENTINEL_HOST}" -p 26379 -a "${REDIS_PASSWORD}" sentinel get-master-addr-by-name master 2>/dev/null | head -1 || echo "")
                   if [ -n "$EXISTING_MASTER" ] && [ "$EXISTING_MASTER" != "Could not connect" ]; then
                     MASTER_HOST="$EXISTING_MASTER"
                     SENTINEL_FOUND_MASTER=true
@@ -283,25 +284,33 @@ spec:
                 fi
               done
 
-              # Second priority: If no Sentinels found master, check if any Redis instance claims to be master
+              # Second priority: a Redis that already is master, else the master the first reachable pod follows
               if [ "$SENTINEL_FOUND_MASTER" = false ]; then
                 echo "No Sentinels available, checking Redis instances directly..."
                 for i in $(seq 0 2); do
-                  REDIS_HOST="redis-${i}.redis-headless.redis.svc.cluster.local"
-                  ROLE_INFO=$(redis-cli -h "${REDIS_HOST}" -p 6379 -a "${REDIS_PASSWORD}" info replication 2>/dev/null | grep "role:master" || echo "")
-                  if [ -n "$ROLE_INFO" ]; then
-                    MASTER_HOST="$REDIS_HOST"
-                    echo "Found current master by role check: $MASTER_HOST"
-                    break
-                  fi
+                  REDIS_HOST="redis-${i}.redis-headless"
+                  ROLE_INFO=$(timeout 3 redis-cli -h "${REDIS_HOST}" -p 6379 -a "${REDIS_PASSWORD}" info replication 2>/dev/null | tr -d '\r' || echo "")
+                  case "$ROLE_INFO" in
+                    *role:master*) MASTER_HOST="$REDIS_HOST"; break ;;
+                    *master_host:*) MASTER_HOST="${MASTER_HOST:-$(echo "$ROLE_INFO" | sed -n 's/^master_host://p')}" ;;
+                  esac
                 done
               fi
 
               # Final fallback: Use pod-0 hostname for initial bootstrap only
-              if [ -z "$MASTER_HOST" ]; then
-                MASTER_HOST="redis-0.redis-headless.redis.svc.cluster.local"
-                echo "No existing master found, using pod-0 for initial bootstrap: $MASTER_HOST"
+              MASTER_HOST="${MASTER_HOST:-redis-0.redis-headless}"
+              echo "Monitoring master: $MASTER_HOST"
+
+              # redis-init can leave pods following each other when they restart seconds apart, and Sentinel
+              # cannot repair that, so first make the local Redis agree with the master monitored here
+              if [ "$HOSTNAME" = "${MASTER_HOST%%.*}" ] || [ "$(hostname -i)" = "$MASTER_HOST" ]; then
+                REPLICAOF="no one"
+              else
+                REPLICAOF="$MASTER_HOST 6379"
               fi
+              until redis-cli -e -h 127.0.0.1 -p 6379 -a "${REDIS_PASSWORD}" replicaof $REPLICAOF >/dev/null 2>&1; do
+                sleep 1
+              done
 
               # Get IP address based on ipFamily setting
               # auto: Use the first IP address for dual-stack compatibility
@@ -349,9 +358,7 @@ spec:
                 fi
               done
 
-              echo "Starting Sentinel with config:"
-              cat /tmp/sentinel.conf
-
+              echo "Starting Sentinel"
               redis-sentinel /tmp/sentinel.conf
           ports:
             - name: sentinel
