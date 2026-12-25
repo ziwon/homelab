@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: redis
+# Rendered from oci://registry-1.docker.io/cloudpirates/redis 0.15.3 so the start scripts can be patched.
+# Charts >= 0.16.1 label volumeClaimTemplates, which is immutable: moving back to the chart needs the
+# StatefulSet recreated with `--cascade=orphan` first.
+resources:
+  - configmaps.yaml
+  - services.yaml
+  - statefulset.yaml

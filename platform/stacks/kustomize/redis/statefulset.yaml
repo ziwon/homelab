@@ -1,0 +1,464 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: redis
+  labels:
+    helm.sh/chart: redis-0.15.3
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/instance: redis
+    app.kubernetes.io/version: "8.2.3"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  serviceName: redis-headless
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+      app.kubernetes.io/instance: redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/instance: redis
+      annotations:
+        checksum/config: 294a093cafef93d0e0b2d399b0d11a262d7f8618f7bfb84afaec0e75430a3dee
+    spec:
+      securityContext:
+        fsGroup: 999
+      automountServiceAccountToken: false
+      initContainers:
+        - name: redis-init
+          image: "docker.io/redis:8.2.3@sha256:49887660cd57f34b2b3bfb73ae135e2265320c48c3d76a9294e9851265e140d6"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsGroup: 999
+            runAsNonRoot: true
+            runAsUser: 999
+            seccompProfile:
+              type: RuntimeDefault
+          imagePullPolicy: Always
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              # Get pod ordinal from hostname
+              POD_ORDINAL=$(hostname | sed 's/.*-//')
+              MY_HOSTNAME=$(hostname)
+
+              # The emptyDir survives a node reboot; a leftover replicaof would override the role chosen below
+              : > /tmp/redis.conf
+
+              echo "Pod ordinal: $POD_ORDINAL, hostname: $MY_HOSTNAME"
+              # Add Redis configurations for better Sentinel failover tolerance
+              echo "" >> /tmp/redis.conf
+              echo "# Configurations for Kubernetes force deletion tolerance" >> /tmp/redis.conf
+              echo "min-slaves-to-write 0" >> /tmp/redis.conf
+              echo "min-slaves-max-lag 0" >> /tmp/redis.conf
+              # A master needs this too: Sentinel can demote it later without a restart
+              echo "masterauth ${REDIS_PASSWORD}" >> /tmp/redis.conf
+
+              # Try to determine current master from Sentinel (if any sentinel is available)
+              # The timeout matters after a node reboot: DNS still has old pod IPs and a connect hangs for minutes
+              CURRENT_MASTER=""
+              SENTINEL_FOUND=false
+
+              # Check if any sentinel is already running and knows the master
+              for i in $(seq 0 2); do
+                SENTINEL_HOST="redis-${i}.redis-headless"
+                MASTER_INFO=$(timeout 3 redis-cli -h "${SENTINEL_HOST}" -p 26379 -a "${REDIS_PASSWORD}" sentinel get-master-addr-by-name master 2>/dev/null | head -1 || echo "")
+                if [ -n "$MASTER_INFO" ] && [ "$MASTER_INFO" != "Could not connect" ]; then
+                  CURRENT_MASTER="$MASTER_INFO"
+                  SENTINEL_FOUND=true
+                  echo "Found current master from sentinel: $CURRENT_MASTER"
+                  break
+                fi
+              done
+
+              # Configuration logic
+              if [ "$SENTINEL_FOUND" = true ] && [ -n "$CURRENT_MASTER" ]; then
+                # Sentinel knows the master - configure accordingly
+                MY_HOSTNAME=$(hostname)
+                MY_IP=$(hostname -i)
+
+                # Sentinel may report an IP, a short service name or an FQDN, so compare only the pod name
+                if [ "$MY_IP" = "$CURRENT_MASTER" ] || [ "$MY_HOSTNAME" = "${CURRENT_MASTER%%.*}" ]; then
+                  echo "I am the current master according to Sentinel"
+                else
+                  echo "Configuring as replica of current master: $CURRENT_MASTER"
+                  echo "replicaof $CURRENT_MASTER 6379" >> /tmp/redis.conf
+                fi
+              else
+                # No sentinel available - use bootstrap logic
+                if [ "$POD_ORDINAL" != "0" ]; then
+                  echo "Bootstrap mode: configuring as replica of pod-0"
+                  # Use hostname-based replication for better resilience
+                  MASTER_HOSTNAME="redis-0.redis-headless"
+                  echo "replicaof $MASTER_HOSTNAME 6379" >> /tmp/redis.conf
+                  echo "Bootstrap replica using pod-0 hostname: $MASTER_HOSTNAME"
+                else
+                  echo "Bootstrap mode: pod-0 starting as initial master"
+                fi
+              fi
+
+
+              echo "Using hostname: ${HOSTNAME}.redis-headless"
+              echo "replica-announce-ip ${HOSTNAME}.redis-headless" >> /tmp/redis.conf
+              echo "replica-announce-port 6379" >> /tmp/redis.conf
+              echo "slave-announce-ip ${HOSTNAME}.redis-headless" >> /tmp/redis.conf
+              echo "slave-announce-port 6379" >> /tmp/redis.conf
+
+              # Make slaves more eligible for promotion during force deletions
+              echo "slave-priority 100" >> /tmp/redis.conf
+              echo "replica-read-only yes" >> /tmp/redis.conf
+
+              # Add user provided settings at the end of file to ensure their precedence
+              echo "" >> /tmp/redis.conf
+              # If there is existing config map or .Values.config value provided - use it
+              if [ -f "/usr/local/etc/redis/redis.conf" ]; then
+                echo "# Content from provided config" >> /tmp/redis.conf
+                cat /usr/local/etc/redis/redis.conf >> /tmp/redis.conf
+              else
+                # Create minimal config if no config exists
+                echo "# Default minimal config" >> /tmp/redis.conf
+                cat >> /tmp/redis.conf << EOF
+              bind * -::*
+              port 6379
+              EOF
+              fi
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-managed-secrets
+                  key: password
+          resources:
+            limits:
+              cpu: 50m
+              memory: 128Mi
+            requests:
+              cpu: 25m
+              memory: 64Mi
+          volumeMounts:
+            - name: config
+              mountPath: /usr/local/etc/redis
+            - name: redis-config
+              mountPath: /tmp
+      containers:
+        - name: redis
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsGroup: 999
+            runAsNonRoot: true
+            runAsUser: 999
+            seccompProfile:
+              type: RuntimeDefault
+          image: "docker.io/redis:8.2.3@sha256:49887660cd57f34b2b3bfb73ae135e2265320c48c3d76a9294e9851265e140d6"
+          imagePullPolicy: Always
+          command:
+            - /bin/sh
+            - -c
+            - |
+              CONFIG_FILE="/tmp/redis.conf"
+
+              redis-server "$CONFIG_FILE" --requirepass "${REDIS_PASSWORD}"
+          ports:
+            - name: redis
+              containerPort: 6379
+              protocol: TCP
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-managed-secrets
+                  key: password
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: redis-managed-secrets
+                  key: password
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -h "127.0.0.1" ping
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+            successThreshold: 1
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -h "127.0.0.1" ping  | grep -q PONG
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+            successThreshold: 1
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/bash
+                  - /scripts/prestop.sh
+          resources:
+            limits:
+              memory: 128Mi
+            requests:
+              cpu: 50m
+              memory: 128Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: redis-config
+              mountPath: /tmp
+            - name: prestop-script
+              mountPath: /scripts
+              readOnly: true
+            - name: config
+              mountPath: /usr/local/etc/redis
+        - name: sentinel
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsGroup: 999
+            runAsNonRoot: true
+            runAsUser: 999
+            seccompProfile:
+              type: RuntimeDefault
+          image: "redis:8.2.3@sha256:49887660cd57f34b2b3bfb73ae135e2265320c48c3d76a9294e9851265e140d6"
+          imagePullPolicy: Always
+          volumeMounts:
+            - name: sentinel-config
+              mountPath: /tmp
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+
+              # Wait for Redis to be ready
+              echo "Waiting for Redis to start..."
+              REDIS_HOST="127.0.0.1"
+              while ! redis-cli -a "${REDIS_PASSWORD}" -h "${REDIS_HOST}" -p 6379 ping >/dev/null 2>&1; do
+                sleep 1
+              done
+              echo "Redis is ready"
+
+              # Determine initial master: query existing Sentinels first, fallback to pod-0 only for bootstrap
+              POD_ORDINAL=$(hostname | sed 's/.*-//')
+              MASTER_HOST=""
+              SENTINEL_FOUND_MASTER=false
+
+              # First priority: Try to query other sentinels to find the current master
+              echo "Checking existing Sentinels for current master..."
+              for i in $(seq 0 2); do
+                if [ "$i" != "$POD_ORDINAL" ]; then
+                  SENTINEL_HOST="redis-${i}.redis-headless"
+                  EXISTING_MASTER=$(timeout 3 redis-cli -h "${SENTINEL_HOST}" -p 26379 -a "${REDIS_PASSWORD}" sentinel get-master-addr-by-name master 2>/dev/null | head -1 || echo "")
+                  if [ -n "$EXISTING_MASTER" ] && [ "$EXISTING_MASTER" != "Could not connect" ]; then
+                    MASTER_HOST="$EXISTING_MASTER"
+                    SENTINEL_FOUND_MASTER=true
+                    echo "Found current master via sentinel: $MASTER_HOST"
+                    break
+                  fi
+                fi
+              done
+
+              # Second priority: a Redis that already is master, else the master the first reachable pod follows
+              if [ "$SENTINEL_FOUND_MASTER" = false ]; then
+                echo "No Sentinels available, checking Redis instances directly..."
+                for i in $(seq 0 2); do
+                  REDIS_HOST="redis-${i}.redis-headless"
+                  ROLE_INFO=$(timeout 3 redis-cli -h "${REDIS_HOST}" -p 6379 -a "${REDIS_PASSWORD}" info replication 2>/dev/null | tr -d '\r' || echo "")
+                  case "$ROLE_INFO" in
+                    *role:master*) MASTER_HOST="$REDIS_HOST"; break ;;
+                    *master_host:*) MASTER_HOST="${MASTER_HOST:-$(echo "$ROLE_INFO" | sed -n 's/^master_host://p')}" ;;
+                  esac
+                done
+              fi
+
+              # Final fallback: Use pod-0 hostname for initial bootstrap only
+              MASTER_HOST="${MASTER_HOST:-redis-0.redis-headless}"
+              echo "Monitoring master: $MASTER_HOST"
+
+              # redis-init can leave pods following each other when they restart seconds apart, and Sentinel
+              # cannot repair that, so first make the local Redis agree with the master monitored here
+              if [ "$HOSTNAME" = "${MASTER_HOST%%.*}" ] || [ "$(hostname -i)" = "$MASTER_HOST" ]; then
+                REPLICAOF="no one"
+              else
+                REPLICAOF="$MASTER_HOST 6379"
+              fi
+              until redis-cli -e -h 127.0.0.1 -p 6379 -a "${REDIS_PASSWORD}" replicaof $REPLICAOF >/dev/null 2>&1; do
+                sleep 1
+              done
+
+              # Get IP address based on ipFamily setting
+              # auto: Use the first IP address for dual-stack compatibility
+              SENTINEL_IP=$(hostname -i | awk '{print $1}')
+              echo "Sentinel using IP address: ${SENTINEL_IP}"
+
+              # Create Sentinel config
+              cat > /tmp/sentinel.conf << EOF
+              port 26379
+              bind * -::*
+              # Enable hostname resolution for Redis Sentinel
+              sentinel resolve-hostnames yes
+              sentinel announce-hostnames yes
+              sentinel monitor master ${MASTER_HOST} 6379 2
+              sentinel down-after-milliseconds master 1500
+              sentinel failover-timeout master 15000
+              sentinel parallel-syncs master 1
+              sentinel auth-pass master "${REDIS_PASSWORD}"
+              requirepass "${REDIS_PASSWORD}"
+              # Make automatic failover more aggressive for Kubernetes force deletions
+              sentinel deny-scripts-reconfig yes
+              # Fix leader election issues during force deletions
+              protected-mode no
+              # CRITICAL: Track disconnected slaves for force deletion tolerance
+              sentinel_link_buffer_size 32768
+              # Allow sentinels to discover each other
+
+              sentinel announce-ip ${HOSTNAME}.redis-headless
+              sentinel announce-port 26379
+              logfile ""
+              loglevel notice
+              EOF
+
+              # Add known sentinels to help with discovery (using hostnames for resilience)
+              for i in $(seq 0 2); do
+                if [ "$i" != "$POD_ORDINAL" ]; then
+                  SENTINEL_HOST="redis-${i}.redis-headless"
+                  # Test if the host is resolvable before adding
+                  if getent hosts "$SENTINEL_HOST" >/dev/null 2>&1; then
+                    SENTINEL_IP=$(getent hosts "$SENTINEL_HOST" | awk '{print $1}' | head -1)
+                    if [ -n "$SENTINEL_IP" ]; then
+                      echo "sentinel known-sentinel master ${SENTINEL_IP} 26379" >> /tmp/sentinel.conf
+                    fi
+                  fi
+                fi
+              done
+
+              echo "Starting Sentinel"
+              redis-sentinel /tmp/sentinel.conf
+          ports:
+            - name: sentinel
+              containerPort: 26379
+              protocol: TCP
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - redis-cli -h "127.0.0.1" -p 26379 -a "${REDIS_PASSWORD}" ping | grep -q PONG
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-managed-secrets
+                  key: password
+          resources:
+            limits:
+              memory: 128Mi
+            requests:
+              cpu: 25m
+              memory: 64Mi
+        - name: metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            privileged: false
+            readOnlyRootFilesystem: true
+            runAsGroup: 999
+            runAsNonRoot: true
+            runAsUser: 999
+            seccompProfile:
+              type: RuntimeDefault
+          image: "docker.io/oliver006/redis_exporter:v1.80.0@sha256:cd5fad1591e585db5b58beec7fca427027c61a4349f50109af67cf2f07964d02"
+          imagePullPolicy: Always
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-managed-secrets
+                  key: password
+          command:
+            - /redis_exporter
+          ports:
+            - name: metrics
+              containerPort: 9121
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+          readinessProbe:
+            httpGet:
+              path: /
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+            successThreshold: 1
+          resources:
+            limits:
+              memory: 64Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+      volumes:
+        - name: redis-config
+          emptyDir: {}
+        - name: sentinel-config
+          emptyDir: {}
+        - name: prestop-script
+          configMap:
+            name: redis-prestop-script
+            defaultMode: 0755
+        - name: config
+          configMap:
+            name: redis-config
+  volumeClaimTemplates:
+    - apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: data
+      spec:
+        accessModes:
+          - "ReadWriteOnce"
+        storageClassName: "local-path"
+        resources:
+          requests:
+            storage: "10Gi"

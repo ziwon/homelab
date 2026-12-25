@@ -6,38 +6,10 @@ apps:
     dependencies:
       - redis-raw
     source:
-      repoURL: oci://registry-1.docker.io/cloudpirates/redis
-      chart: .
-      targetRevision: 0.15.3 
-      helm:
-        releaseName: redis
-        values: |
-          architecture: replication
-          replicaCount: 3
-
-          auth:
-            enabled: true
-            sentinel: true
-            existingSecret: redis-managed-secrets
-            existingSecretPasswordKey: password
-
-          persistence:
-            enabled: true
-            storageClass: local-path
-            size: 10Gi
-
-          sentinel:
-            enabled: true
-            masterName: master
-            quorum: 2
-
-          metrics:
-            enabled: true
-            service:
-              type: ClusterIP
-              port: 9121
-            serviceMonitor:
-              enabled: false
+      repoURL: git@github.com:ziwon/homelab.git
+      targetRevision: main
+      path: platform/stacks/kustomize/redis
+      kustomize: {}
 
   - name: redis-raw
     namespace: redis
@@ -149,6 +121,11 @@ apps:
                               timeout connect 3s
                               timeout client 1m
                               timeout server 1m
+                              default-server check inter 1s fall 2 rise 1 resolvers kubernetes init-addr libc,none
+
+                            # Pod IPs change on every restart, so keep resolving instead of only at startup
+                            resolvers kubernetes
+                              parse-resolv-conf
 
                             frontend redis
                               bind *:6379
@@ -163,9 +140,9 @@ apps:
                               tcp-check expect string role:master
                               tcp-check send QUIT\r\n
                               tcp-check expect string +OK
-                              server redis-0 redis-0.redis-headless.redis.svc.cluster.local:6379 check inter 1s fall 2 rise 1
-                              server redis-1 redis-1.redis-headless.redis.svc.cluster.local:6379 check inter 1s fall 2 rise 1
-                              server redis-2 redis-2.redis-headless.redis.svc.cluster.local:6379 check inter 1s fall 2 rise 1
+                              server redis-0 redis-0.redis-headless.redis.svc.cluster.local:6379
+                              server redis-1 redis-1.redis-headless.redis.svc.cluster.local:6379
+                              server redis-2 redis-2.redis-headless.redis.svc.cluster.local:6379
                             EOF
                             haproxy -c -f /tmp/haproxy.cfg
                             exec haproxy -f /tmp/haproxy.cfg
